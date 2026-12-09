@@ -4,7 +4,7 @@ import CryptoKit
 
 /// Filters + captures NSPasteboard changes into the encrypted vault.
 /// Polls 4×/sec (OpenKey-Raycast hybrid: cheap, robust, no XPC boldness).
-final class ClipboardCaptureService {
+public final class ClipboardCaptureService {
     private var timer: Timer?
     private var lastChangeCount: Int = NSPasteboard.general.changeCount
     private var lastContentHash = Data()
@@ -39,8 +39,9 @@ final class ClipboardCaptureService {
         guard changeCount != lastChangeCount else { return }
         lastChangeCount = changeCount
 
+        guard changeCount != ClipboardPaster.lastWrittenChangeCount else { return }
         guard isGenerallyCapturable(pasteboard) else { return }
-        guard let entry = Self.readEntry(pasteboard) else { return }
+        guard let entry = Self.readEntry(from: pasteboard) else { return }
 
         // Dedup consecutive duplicates (copy same file twice…).
         let hash = entry.payloadHash()
@@ -56,8 +57,7 @@ final class ClipboardCaptureService {
         case .image:
             _ = ClipboardStore.shared.insert(kind: .image, payload: entry.imageData, bundleID: bundleID)
         case .fileURL:
-            let url = entry.fileURL
-            _ = ClipboardStore.shared.insert(kind: .fileURL, payload: Data(url.absoluteString.utf8), bundleID: bundleID)
+            _ = ClipboardStore.shared.insert(kind: .fileURL, payload: ClipboardEntry.encodeFileURLs(entry.fileURLs), bundleID: bundleID)
         }
 
         ClipboardStore.shared.prune(keep: AppSettings.shared.clipboardRetentionLimit)
@@ -71,17 +71,18 @@ final class ClipboardCaptureService {
         return true
     }
 
-    private static func readEntry(_ pasteboard: NSPasteboard) -> ClipboardEntry? {
+    public static func readEntry(from pasteboard: NSPasteboard) -> ClipboardEntry? {
         var entry = ClipboardEntry(id: -1, kind: .text, createdAt: Date(), sourceBundleID: "")
 
+        let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        if !urls.isEmpty {
+            entry.kind = .fileURL
+            entry.fileURLs = urls
+            return entry
+        }
         if let data = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff) {
             entry.kind = .image
             entry.imageData = data
-            return entry
-        }
-        if let urlRaw = pasteboard.string(forType: .fileURL), let url = URL(string: urlRaw) {
-            entry.kind = .fileURL
-            entry.fileURL = url
             return entry
         }
         if let text = pasteboard.string(forType: .string) {
@@ -99,31 +100,37 @@ private extension ClipboardEntry {
         case .text:
             return Data(SHA256.hash(data: Data(text.utf8)))
         case .image:
-            // Hash some deterministic bytes: size + first/last 512 B.
-            var h = [UInt8](String(imageData.count).utf8)
-            h += Array(imageData.prefix(512)).map { $0 }
-            h += Array(imageData.suffix(512)).map { $0 }
-            return Data(h)
+            return Data(SHA256.hash(data: imageData))
         case .fileURL:
-            return Data(fileURL.absoluteString.utf8)
+            return Data(SHA256.hash(data: ClipboardEntry.encodeFileURLs(fileURLs)))
         }
     }
 }
 
 /// Puts a clipboard entry back on the pasteboard and triggers paste in the
 /// frontmost app (cmd+V targeted at the pid only).
-enum ClipboardPaster {
-    static func paste(_ entry: ClipboardEntry) {
-        let pasteboard = NSPasteboard.general
+public enum ClipboardPaster {
+    static var lastWrittenChangeCount = -1
+
+    private static let pngSignature = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+    public static func write(_ entry: ClipboardEntry, to pasteboard: NSPasteboard) {
         pasteboard.clearContents()
         switch entry.kind {
         case .text:
             pasteboard.setString(entry.text, forType: .string)
         case .image:
-            pasteboard.setData(entry.imageData, forType: .png)
+            let type: NSPasteboard.PasteboardType = entry.imageData.starts(with: pngSignature) ? .png : .tiff
+            pasteboard.setData(entry.imageData, forType: type)
         case .fileURL:
-            pasteboard.setData(Data(entry.fileURL.absoluteString.utf8), forType: .fileURL)
+            pasteboard.writeObjects(entry.fileURLs.map { $0 as NSURL })
         }
+    }
+
+    static func paste(_ entry: ClipboardEntry) {
+        let pasteboard = NSPasteboard.general
+        write(entry, to: pasteboard)
+        lastWrittenChangeCount = pasteboard.changeCount
         ClipboardStore.shared.touchLastUsed(id: entry.id)
 
         guard let app = NSWorkspace.shared.frontmostApplication else { return }

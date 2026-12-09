@@ -755,7 +755,7 @@ private struct SettingsSystemTab: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Giới hạn lưu trữ: tối đa \(model.retentionLimit) mục gần nhất")
                                     .font(.callout.weight(.medium))
-                                Text("Dữ liệu được mã hóa AES-256-GCM với khóa bảo vệ trong macOS Keychain.")
+                                Text("Dữ liệu được mã hóa AES-256-GCM với khóa riêng chỉ tài khoản của bạn đọc được.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

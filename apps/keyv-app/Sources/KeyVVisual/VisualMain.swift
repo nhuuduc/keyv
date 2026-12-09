@@ -282,6 +282,12 @@ struct KeyVVisualHarness {
             renderPNG(appsPreview(), size: NSSize(width: 640, height: 420), name: "kv_apps\(suffix).png", dark: isDark)
         case "overlayrows":
             renderPNG(overlayRowsPreview(), size: NSSize(width: 580, height: 440), name: "kv_overlayrows\(suffix).png", dark: isDark)
+        case "overlay-live":
+            let controller = PickerController()
+            controller.reload()
+            let select = CommandLine.arguments.first { $0.hasPrefix("--select=") }.flatMap { Int($0.dropFirst(9)) } ?? 0
+            controller.selectionIndex = select
+            renderPNG(PickerList(controller: controller), size: NSSize(width: 780, height: 470), name: "kv_overlay_live\(suffix)\(select).png", dark: isDark)
         case "overlay":
             let controller = PickerController()
             controller.entries = [
@@ -291,7 +297,7 @@ struct KeyVVisualHarness {
                 ClipboardEntry(id: 4, kind: .text, createdAt: Date(), sourceBundleID: "com.tinyspeck.slackmacgap", text: "fix: đổi mode qua ⌥Space rồi gõ thử 'ddawng' = đăng như TestNote…"),
             ]
             controller.selectionIndex = 0
-            renderPNG(PickerList(controller: controller), size: NSSize(width: 580, height: 440), name: "kv_overlay\(suffix).png", dark: isDark)
+            renderPNG(PickerList(controller: controller), size: NSSize(width: 780, height: 470), name: "kv_overlay\(suffix).png", dark: isDark)
         default:
             exit(2)
         }

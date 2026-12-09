@@ -4,6 +4,7 @@ import CoreGraphics
 import KeyVCore
 import KeyVHostKit
 import AppKit
+import CryptoKit
 
 // FFI wrapper + host + updater smoke test (no XCTest on Command Line Tools) —
 // mirrors the Rust engine semantics through the Swift ViEngine layer. Exit 0 = pass.
@@ -1466,6 +1467,73 @@ MainActor.assumeIsolated {
     check(picker.handleEscape() ? "close" : "clear", "clear", "PickerController first Esc clears searchQuery")
     check(String(picker.filteredEntries.count), "3", "PickerController restores entries after clearing query")
     check(picker.handleEscape() ? "close" : "clear", "close", "PickerController second Esc closes panel")
+}
+
+do {
+    let pb = NSPasteboard(name: NSPasteboard.Name("keyv.smoke.\(UUID().uuidString)"))
+    defer { pb.releaseGlobally() }
+    let icon = NSImage(size: NSSize(width: 8, height: 8))
+    icon.lockFocus(); NSColor.red.setFill(); NSRect(x: 0, y: 0, width: 8, height: 8).fill(); icon.unlockFocus()
+    let tiff = icon.tiffRepresentation ?? Data()
+    let a = URL(fileURLWithPath: "/tmp/keyv-smoke-a.pdf")
+    let b = URL(fileURLWithPath: "/tmp/keyv-smoke-b.png")
+
+    pb.clearContents()
+    pb.writeObjects([a as NSURL, b as NSURL])
+    pb.setData(tiff, forType: .tiff)
+    pb.setString("keyv-smoke-a.pdf", forType: .string)
+    let finderLike = ClipboardCaptureService.readEntry(from: pb)
+    check(finderLike?.kind.rawValue ?? "nil", "fileURL", "Clipboard Finder copy with icon TIFF is captured as files")
+    check(finderLike?.fileURLs.map(\.path).joined(separator: ",") ?? "", "/tmp/keyv-smoke-a.pdf,/tmp/keyv-smoke-b.png", "Clipboard keeps every copied file")
+
+    if let finderLike {
+        ClipboardPaster.write(finderLike, to: pb)
+        let back = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        check(back.map(\.path).joined(separator: ","), "/tmp/keyv-smoke-a.pdf,/tmp/keyv-smoke-b.png", "Clipboard pastes every file back as file URLs")
+    }
+
+    let tiffEntry = ClipboardEntry(id: 1, kind: .image, createdAt: Date(), sourceBundleID: "", imageData: tiff)
+    ClipboardPaster.write(tiffEntry, to: pb)
+    check(pb.data(forType: .png) == nil ? "no-png" : "png", "no-png", "Clipboard TIFF image is not labelled PNG")
+    check(pb.data(forType: .tiff) == tiff ? "tiff" : "missing", "tiff", "Clipboard TIFF image pasted as TIFF")
+
+    let dbURL = FileManager.default.temporaryDirectory.appendingPathComponent("keyv-smoke-\(UUID().uuidString).db")
+    defer { try? FileManager.default.removeItem(at: dbURL) }
+    let store = ClipboardStore(dbPath: dbURL, key: SymmetricKey(size: .bits256))
+    let old = store.insert(kind: .text, payload: Data("cũ".utf8), bundleID: "", createdAt: Date(timeIntervalSince1970: 1_000))
+    _ = store.insert(kind: .text, payload: Data("mới".utf8), bundleID: "", createdAt: Date(timeIntervalSince1970: 2_000))
+    store.touchLastUsed(id: old)
+    let afterTouch = store.latest(limit: 10).map(\.text)
+    check(afterTouch.joined(separator: ","), "cũ,mới", "Clipboard pasted entry survives and moves to top")
+}
+
+do {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("keyv-smoke-key-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let keyFile = dir.appendingPathComponent("vault.key")
+    let legacy = Data((0..<32).map { UInt8($0) })
+    let keyBytes: (SymmetricKey) -> Data = { k in k.withUnsafeBytes { Data($0) } }
+
+    let migrated = ClipboardStore.resolveVaultKey(keyFile: keyFile) { .found(legacy) }
+    check(keyBytes(migrated) == legacy ? "same" : "diff", "same", "Vault key migrates legacy Keychain key")
+    check((try? Data(contentsOf: keyFile)) == legacy ? "persisted" : "missing", "persisted", "Vault key persisted to file")
+    let perms = (try? FileManager.default.attributesOfItem(atPath: keyFile.path)[.posixPermissions] as? Int) ?? -1
+    check(String(perms, radix: 8), "600", "Vault key file is owner-only")
+    let excluded = (try? keyFile.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) ?? nil
+    check(excluded == true ? "excluded" : "backed-up", "excluded", "Vault key file excluded from backup")
+
+    var legacyCalls = 0
+    let reloaded = ClipboardStore.resolveVaultKey(keyFile: keyFile) { legacyCalls += 1; return .notFound }
+    check(keyBytes(reloaded) == legacy && legacyCalls == 0 ? "file" : "keychain", "file", "Vault key read from file without touching Keychain")
+
+    try? FileManager.default.removeItem(at: keyFile)
+    let fresh = ClipboardStore.resolveVaultKey(keyFile: keyFile) { .notFound }
+    let freshAgain = ClipboardStore.resolveVaultKey(keyFile: keyFile) { .notFound }
+    check(keyBytes(fresh) == keyBytes(freshAgain) ? "stable" : "changed", "stable", "Vault key generated once and reused")
+
+    try? FileManager.default.removeItem(at: keyFile)
+    _ = ClipboardStore.resolveVaultKey(keyFile: keyFile) { .unavailable }
+    check(FileManager.default.fileExists(atPath: keyFile.path) ? "written" : "absent", "absent", "Vault key not overwritten when Keychain access denied")
 }
 
 if failures.isEmpty {
