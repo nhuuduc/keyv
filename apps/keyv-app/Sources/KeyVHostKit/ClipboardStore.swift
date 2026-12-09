@@ -23,7 +23,11 @@ public struct ClipboardEntry: Identifiable, Equatable {
     // Payload decoded lazily (one of these based on kind):
     public var text: String = ""
     public var imageData: Data = .init()
-    public var fileURL: URL = .init(fileURLWithPath: "")
+    public var fileURLs: [URL] = []
+    public var fileURL: URL {
+        get { fileURLs.first ?? URL(fileURLWithPath: "") }
+        set { fileURLs = [newValue] }
+    }
 
     public init(id: Int64,
                 kind: Kind,
@@ -31,29 +35,39 @@ public struct ClipboardEntry: Identifiable, Equatable {
                 sourceBundleID: String,
                 text: String = "",
                 imageData: Data = .init(),
-                fileURL: URL = .init(fileURLWithPath: "")) {
+                fileURL: URL? = nil) {
         self.id = id
         self.kind = kind
         self.createdAt = createdAt
         self.sourceBundleID = sourceBundleID
         self.text = text
         self.imageData = imageData
-        self.fileURL = fileURL
+        self.fileURLs = fileURL.map { [$0] } ?? []
+    }
+
+    static func encodeFileURLs(_ urls: [URL]) -> Data {
+        Data(urls.map(\.absoluteString).joined(separator: "\n").utf8)
+    }
+
+    static func decodeFileURLs(_ data: Data) -> [URL] {
+        (String(data: data, encoding: .utf8) ?? "")
+            .split(separator: "\n")
+            .compactMap { URL(string: String($0)) }
     }
 }
 
 /// SQLite + AES-256-GCM vault (Gotcha 4: no SQLCipher dependency, AES at the
-/// application layer with a macOS Keychain-resident 256-bit key; large blobs
+/// application layer with a 256-bit key in a 0600 file beside the DB; large blobs
 /// stay in-DB for P4-MVP, sized-config pruning trims the table).
-final class ClipboardStore {
+public final class ClipboardStore {
     static let shared = ClipboardStore()
 
     private var db: OpaquePointer?
     private var key = SymmetricKey(size: .bits256)
     private let queue = DispatchQueue(label: "keyv.clipboard-store", qos: .utility)
 
-    init(dbPath: URL? = nil) {
-        key = Self.loadOrCreateVaultKey()
+    public init(dbPath: URL? = nil, key: SymmetricKey? = nil) {
+        self.key = key ?? Self.loadOrCreateVaultKey()
         db = openConnection(at: dbPath ?? Self.defaultPath())
         if let db {
             Self.execSchema(db)
@@ -77,39 +91,77 @@ final class ClipboardStore {
         dataDir().appendingPathComponent("clipboard.db")
     }
 
-    // MARK: - Keychain key
+    // MARK: - Vault key
+
+    public enum LegacyKeyLookup {
+        case found(Data)
+        case notFound
+        case unavailable
+    }
+
+    static func defaultKeyFile() -> URL {
+        dataDir().appendingPathComponent("vault.key")
+    }
 
     private static func loadOrCreateVaultKey() -> SymmetricKey {
-        let service = "KeyV"
-        let account = "clipboard-vault-key"
+        resolveVaultKey(keyFile: defaultKeyFile(), legacyLookup: lookupLegacyKeychainKey)
+    }
 
+    public static func resolveVaultKey(keyFile: URL, legacyLookup: () -> LegacyKeyLookup) -> SymmetricKey {
+        if let data = try? Data(contentsOf: keyFile), data.count == 32 {
+            return SymmetricKey(data: data)
+        }
+
+        let keyData: Data
+        switch legacyLookup() {
+        case .found(let legacy) where legacy.count == 32:
+            keyData = legacy
+        case .found, .notFound:
+            keyData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        case .unavailable:
+            NSLog("[KeyV] legacy Keychain vault key unreadable; using in-memory key for this session")
+            return SymmetricKey(size: .bits256)
+        }
+
+        if !writeKeyFile(keyData, to: keyFile) {
+            NSLog("[KeyV] could not persist vault key at \(keyFile.path); using in-memory key")
+        }
+        return SymmetricKey(data: keyData)
+    }
+
+    private static func writeKeyFile(_ data: Data, to url: URL) -> Bool {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else { return false }
+        let written = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        let synced = fsync(fd) == 0
+        close(fd)
+        guard written == data.count, synced, rename(tmp.path, url.path) == 0 else {
+            unlink(tmp.path)
+            return false
+        }
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? target.setResourceValues(values)
+        return true
+    }
+
+    private static func lookupLegacyKeychainKey() -> LegacyKeyLookup {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrService as String: "KeyV",
+            kSecAttrAccount as String: "clipboard-vault-key",
             kSecReturnData as String: true,
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecSuccess, let data = item as? Data {
-            return SymmetricKey(data: data)
+            return .found(data)
         }
-
-        // Generate and store a fresh key.
-        let key = SymmetricKey(size: .bits256)
-        let keyData = key.withUnsafeBytes { Data($0) }
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-            kSecValueData as String: keyData,
-        ]
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus != errSecSuccess {
-            NSLog("[KeyV] Keychain add failed (\(addStatus)); using in-memory key (vault lost on exit)")
-        }
-        return key
+        return status == errSecItemNotFound ? .notFound : .unavailable
     }
 
     // MARK: - SQLite plumbing
@@ -164,7 +216,7 @@ final class ClipboardStore {
         case dbFailed
     }
 
-    func insert(kind: ClipboardEntry.Kind, payload: Data, bundleID: String, createdAt: Date = Date()) -> Int64 {
+    public func insert(kind: ClipboardEntry.Kind, payload: Data, bundleID: String, createdAt: Date = Date()) -> Int64 {
         guard let db else { return -1 }
         let id = Int64(Date().timeIntervalSince1970 * 1_000)
         let aad = "\(kind.rawValue)#\(createdAt.timeIntervalSince1970)"
@@ -195,7 +247,7 @@ final class ClipboardStore {
         }
     }
 
-    func latest(limit: Int) -> [ClipboardEntry] {
+    public func latest(limit: Int) -> [ClipboardEntry] {
         guard let db else { return [] }
         return queue.sync {
             var out: [ClipboardEntry] = []
@@ -224,7 +276,7 @@ final class ClipboardStore {
                 case .image:
                     entry.imageData = plain
                 case .fileURL:
-                    entry.fileURL = URL(string: String(data: plain, encoding: .utf8) ?? "") ?? entry.fileURL
+                    entry.fileURLs = ClipboardEntry.decodeFileURLs(plain)
                 }
                 out.append(entry)
             }
@@ -252,11 +304,33 @@ final class ClipboardStore {
         }
     }
 
-    func touchLastUsed(id: Int64) {
-        // For P4-MVP frecency = reorder by created; P4.1 adds use_count.
+    public func touchLastUsed(id: Int64, at date: Date = Date()) {
         guard let db else { return }
-        _ = queue.sync {
-            sqlite3_exec(db, "UPDATE entries SET created = \(Date().timeIntervalSince1970) WHERE id = \(id)", nil, nil, nil)
+        queue.sync {
+            var select: OpaquePointer?
+            defer { sqlite3_finalize(select) }
+            guard sqlite3_prepare_v2(db, "SELECT kind, created, data FROM entries WHERE id = ?", -1, &select, nil) == SQLITE_OK else { return }
+            sqlite3_bind_int64(select, 1, id)
+            guard sqlite3_step(select) == SQLITE_ROW else { return }
+            let kindRaw = String(cString: sqlite3_column_text(select, 0))
+            let created = sqlite3_column_double(select, 1)
+            let dataLen = Int(sqlite3_column_bytes(select, 2))
+            let combined = sqlite3_column_blob(select, 2).map { Data(bytes: $0, count: dataLen) } ?? Data()
+            guard let plain = Self.unseal(combined: combined, aad: "\(kindRaw)#\(created)", key: key) else { return }
+
+            let newCreated = max(date.timeIntervalSince1970, created)
+            let resealed = Self.seal(plain: plain, aad: "\(kindRaw)#\(newCreated)", key: key)
+            guard !resealed.isEmpty else { return }
+
+            var update: OpaquePointer?
+            defer { sqlite3_finalize(update) }
+            guard sqlite3_prepare_v2(db, "UPDATE entries SET created = ?, data = ? WHERE id = ?", -1, &update, nil) == SQLITE_OK else { return }
+            sqlite3_bind_double(update, 1, newCreated)
+            resealed.withUnsafeBytes { rawBuf in
+                sqlite3_bind_blob(update, 2, rawBuf.baseAddress, Int32(rawBuf.count), SQLITE_TRANSIENT)
+            }
+            sqlite3_bind_int64(update, 3, id)
+            _ = sqlite3_step(update)
         }
     }
 }
